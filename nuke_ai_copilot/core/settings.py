@@ -135,11 +135,13 @@ def _build_cli_cmd(bin_path, args):
     args = [str(a) for a in (args or [])]
     if sys.platform == "win32" and re.search(r"\.(cmd|bat)$", bin_path, re.IGNORECASE):
         def _quote(s):
-            if re.search(r'[\s"&|<>^]', s):
+            if not s or re.search(r'[\s"&|<>^]', s):
                 return '"' + s.replace('"', '""') + '"'
             return s
-        cmd_str = '""{}" {}"'.format(bin_path, " ".join(_quote(a) for a in args))
-        return ["cmd.exe", "/d", "/s", "/c", cmd_str]
+        joined = " ".join(_quote(a) for a in args)
+        if joined:
+            return f'cmd.exe /d /s /c ""{bin_path}" {joined}"'
+        return f'cmd.exe /d /s /c ""{bin_path}""'
     return [bin_path] + args
 
 
@@ -347,6 +349,9 @@ def load_settings(auto_detect=False):
         merged = deep_merge(DEFAULT_SETTINGS, raw)
         if merged["providers"]["gemini-cli"].get("binaryPath") == "gemini":
             merged["providers"]["gemini-cli"]["binaryPath"] = "agy"
+        retired_codex = {"gpt-5", "gpt-5-codex", "gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4", "gpt-5.1-codex-mini", "o4-mini"}
+        if merged["providers"]["codex-cli"].get("model") in retired_codex:
+            merged["providers"]["codex-cli"]["model"] = ""
         return merged
     except Exception:
         return deep_merge(DEFAULT_SETTINGS, {})
@@ -384,7 +389,7 @@ def install_cli_package(cli_type, on_output=None):
             return {"ok": False, "error": f"无法启动安装器: {exc}"}
     else:
         npm_bin = "npm.cmd" if sys.platform == "win32" else "npm"
-        cmd = _build_cli_cmd(npm_bin, ["install", "-g", meta["pkg"]])
+        cmd = _build_cli_cmd(npm_bin, ["install", "-g", f"{meta['pkg']}@latest"])
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

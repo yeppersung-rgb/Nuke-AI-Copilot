@@ -125,6 +125,51 @@ class TestNukeAICopilotCore(unittest.TestCase):
         names = {t["name"] for t in nuke_tools.TOOL_DEFINITIONS}
         self.assertEqual(names, set(nuke_tools.TOOL_HANDLERS.keys()))
 
+    def test_codex_models_cache_chatgpt_only(self):
+        tmp = tempfile.mkdtemp(prefix="nuke_copilot_codex_")
+        cache_path = os.path.join(tmp, "models_cache.json")
+        old_env = os.environ.get("CODEX_HOME")
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "models": [
+                        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "supported_in_api": False, "visibility": "list", "priority": 3},
+                        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "supported_in_api": False, "visibility": "list", "priority": 0},
+                        {"slug": "hidden-internal", "display_name": "Hidden", "supported_in_api": False, "visibility": "hide", "priority": 1},
+                    ]
+                }, f)
+            os.environ["CODEX_HOME"] = tmp
+            res = models._read_codex_local_models()
+            self.assertEqual([m["id"] for m in res], ["gpt-6.2-sol", "gpt-6-luna"])
+        finally:
+            if old_env is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old_env
+            try:
+                os.remove(cache_path)
+                os.rmdir(tmp)
+            except Exception:
+                pass
+
+    def test_windows_cmd_wrapper(self):
+        if sys.platform != "win32":
+            return
+        tmp = tempfile.mkdtemp(prefix="nuke_copilot_cmd_")
+        bat = os.path.join(tmp, "mock cli.cmd")
+        try:
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write("@echo off\r\necho ARGS:%*\r\n")
+            r = settings.run_cli_sync(bat, ["exec", "--json", "hello world"], timeout_sec=5.0)
+            self.assertEqual(r["returncode"], 0, r)
+            self.assertIn("exec --json", r["stdout"])
+        finally:
+            try:
+                os.remove(bat)
+                os.rmdir(tmp)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

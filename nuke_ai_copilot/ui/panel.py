@@ -340,7 +340,8 @@ class NukeAICopilotPanel(QtWidgets.QWidget):
         if found >= 0:
             self._model_combo.setCurrentIndex(found)
         elif cur_model:
-            self._model_combo.setEditText(cur_model)
+            self._model_combo.addItem(cur_model, cur_model)
+            self._model_combo.setCurrentIndex(self._model_combo.count() - 1)
         self._model_combo.blockSignals(False)
 
     def _on_provider_changed(self):
@@ -536,8 +537,9 @@ class NukeAICopilotPanel(QtWidgets.QWidget):
         if not text and not self._attachments:
             return
 
-        # Sync project path before sending
+        # Sync project path & active dropdowns before sending
         self._check_script_changed()
+        self._on_model_changed()
 
         atts = list(self._attachments)
         self._attachments = []

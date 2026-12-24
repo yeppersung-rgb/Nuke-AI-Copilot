@@ -28,14 +28,16 @@ import urllib.error
 import urllib.request
 
 from . import mcp_server as mcp_mod
+from . import models as models_mod
 from . import nuke_tools
-from .settings import check_cli_auth_status, detect_cli_binary, run_cli_sync, spawn_cli
+from .settings import check_cli_auth_status, detect_cli_binary, run_cli_sync, save_settings, spawn_cli
 
 MAX_AGENT_STEPS = 16
 
 _REGISTERED_CLI_SERVERS = []  # list of (cli_type, bin_path, instance_name)
 _REG_LOCK = threading.Lock()
 _CLI_BIN_CACHE = {}  # (cli_type, custom_bin) -> (timestamp, bin_path)
+_CODEX_EXEC_FLAGS_CACHE = {}
 _DIRECT_CALL_SEQ = 0
 
 NUKE_MCP_CHEATSHEET = "\n".join([
@@ -537,6 +539,23 @@ def prewarm_cli_provider(settings):
         pass
 
 
+def _detect_codex_exec_approval_flags(bin_path):
+    if bin_path in _CODEX_EXEC_FLAGS_CACHE:
+        return list(_CODEX_EXEC_FLAGS_CACHE[bin_path])
+    res = run_cli_sync(bin_path, ["exec", "--help"], timeout_sec=5.0)
+    help_txt = f"{res.get('stdout', '')}\n{res.get('stderr', '')}"
+    if "--dangerously-bypass-approvals-and-sandbox" in help_txt:
+        flags = ["--dangerously-bypass-approvals-and-sandbox"]
+    elif "--approve-for-me" in help_txt:
+        flags = ["-s", "workspace-write", "--approve-for-me"]
+    elif "--full-auto" in help_txt:
+        flags = ["--full-auto"]
+    else:
+        flags = ["-s", "workspace-write"]
+    _CODEX_EXEC_FLAGS_CACHE[bin_path] = flags
+    return list(flags)
+
+
 def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, cancel_event, resume_id=""):
     bin_path = _resolve_cli_bin_fast(cli_type, provider_cfg.get("binaryPath"))
     server = mcp_mod.get_mcp_server()
@@ -609,15 +628,16 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
 
     elif cli_type == "codex-cli":
         _ensure_cli_mcp_registered(cli_type, bin_path, instance_name, mcp_url)
+        codex_flags = _detect_codex_exec_approval_flags(bin_path)
         if resume_id:
-            args = ["exec", "resume", resume_id, "--json", "--skip-git-repo-check", "-o", codex_last_msg_path]
+            args = ["exec", "resume", resume_id, "--json", "--skip-git-repo-check"]
+            if "--dangerously-bypass-approvals-and-sandbox" in codex_flags:
+                args.append("--dangerously-bypass-approvals-and-sandbox")
+            args.extend(["-o", codex_last_msg_path])
         else:
-            args = [
-                "exec", "--json", "--skip-git-repo-check",
-                "-s", "workspace-write",
-                "--approve-for-me",
-                "-o", codex_last_msg_path,
-            ]
+            args = ["exec", "--json", "--skip-git-repo-check"]
+            args.extend(codex_flags)
+            args.extend(["-o", codex_last_msg_path])
             for d in attach_dirs:
                 args.extend(["--add-dir", d])
         for img in attach_images:
@@ -695,6 +715,11 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
         if cli_type == "codex-cli":
             if evt.get("type") == "thread.started" and evt.get("thread_id"):
                 new_session_id = evt["thread_id"]
+            if evt.get("type") == "error" and evt.get("message"):
+                stderr_chunks.append(str(evt["message"]) + "\n")
+            if evt.get("type") == "turn.failed" and isinstance(evt.get("error"), dict):
+                if evt["error"].get("message"):
+                    stderr_chunks.append(str(evt["error"]["message"]) + "\n")
             if evt.get("type") == "item.completed" and isinstance(evt.get("item"), dict):
                 item = evt["item"]
                 if item.get("type") == "agent_message" and item.get("text"):
@@ -707,8 +732,16 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
     try:
         proc = spawn_cli(bin_path, args, cwd=run_tmp_dir, stdin_pipe=pipe_stdin)
         if pipe_stdin and proc.stdin:
-            proc.stdin.write(full_prompt.encode("utf-8"))
-            proc.stdin.close()
+            try:
+                proc.stdin.write(full_prompt.encode("utf-8"))
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
 
         def _read_stderr():
             if not proc.stderr:
@@ -777,6 +810,24 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
 # ---------------------------------------------------------------------------
 # Public Entry Points
 # ---------------------------------------------------------------------------
+def _get_codex_fallback_models(failed_model=""):
+    seen = {failed_model} if failed_model else set()
+    cands = []
+    try:
+        for m in models_mod._read_codex_local_models():
+            mid = m.get("id", "")
+            if mid and mid not in seen:
+                seen.add(mid)
+                cands.append(mid)
+    except Exception:
+        pass
+    for mid in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna", "gpt-6.1-sol"):
+        if mid not in seen:
+            seen.add(mid)
+            cands.append(mid)
+    return cands[:6]
+
+
 def run_agent_turn(settings, history, callbacks=None, cancel_event=None, resume_session_id=""):
     """Execute one full AI agent turn using the currently active provider."""
     callbacks = callbacks or {}
@@ -784,9 +835,44 @@ def run_agent_turn(settings, history, callbacks=None, cancel_event=None, resume_
     provider_cfg = (settings.get("providers") or {}).get(provider_id) or {}
 
     if provider_id in ("gemini-cli", "claude-cli", "codex-cli"):
-        return _run_cli_provider(
-            provider_id, provider_cfg, settings, history, callbacks, cancel_event, resume_id=resume_session_id
-        )
+        try:
+            return _run_cli_provider(
+                provider_id, provider_cfg, settings, history, callbacks, cancel_event, resume_id=resume_session_id
+            )
+        except Exception as exc:
+            err_str = str(exc)
+            if provider_id == "codex-cli" and (
+                "model_not_in_accessible_catalog" in err_str or "model_not_found" in err_str
+            ):
+                import re as _re
+                failed_m = (provider_cfg.get("model") or "").strip()
+                m_match = _re.search(r"The '([^']+)' model is not supported", err_str)
+                rejected_slug = m_match.group(1) if m_match else failed_m
+                last_exc = exc
+                for cand in _get_codex_fallback_models(rejected_slug):
+                    if cancel_event and cancel_event.is_set():
+                        raise
+                    retry_cfg = dict(provider_cfg)
+                    retry_cfg["model"] = cand
+                    try:
+                        res = _run_cli_provider(
+                            provider_id, retry_cfg, settings, history, callbacks, cancel_event, resume_id=""
+                        )
+                        try:
+                            settings.setdefault("providers", {}).setdefault("codex-cli", {})["model"] = cand
+                            save_settings(settings)
+                        except Exception:
+                            pass
+                        return res
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        if (
+                            "model_not_in_accessible_catalog" not in str(retry_exc)
+                            and "model_not_found" not in str(retry_exc)
+                        ):
+                            raise
+                raise last_exc
+            raise
     if provider_id == "anthropic":
         return _run_anthropic(provider_cfg, settings, history, callbacks, cancel_event)
     if provider_id == "gemini":

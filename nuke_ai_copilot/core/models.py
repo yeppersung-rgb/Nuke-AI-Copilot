@@ -35,11 +35,13 @@ PRESET_MODELS = {
         {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
     ],
     "codex-cli": [
-        {"id": "", "label": "默认模型（CLI 自动选择）"},
+        {"id": "", "label": "默认模型（CLI 自动选择最新）"},
         {"id": "gpt-6.2-sol", "label": "GPT-6.2 Sol（推荐主力）"},
-        {"id": "gpt-6.3-astra", "label": "GPT-6.3 Astra（旗舰）"},
-        {"id": "gpt-5-codex", "label": "GPT-5 Codex"},
-        {"id": "gpt-5", "label": "GPT-5"},
+        {"id": "gpt-6.2-astra", "label": "GPT-6.2 Astra（最强旗舰）"},
+        {"id": "gpt-6.3-astra", "label": "GPT-6.3 Astra（前沿旗舰）"},
+        {"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra（视觉/均衡）"},
+        {"id": "gpt-6-luna", "label": "GPT-6 Luna（极速省额度）"},
+        {"id": "gpt-5.6-luna", "label": "GPT-5.6 Luna（轻量省额度）"},
     ],
     "openrouter": [
         {"id": "anthropic/claude-sonnet-4", "label": "Claude Sonnet 4 (Anthropic)"},
@@ -103,9 +105,49 @@ def _save_cache(provider_id, models):
         pass
 
 
+def _read_codex_local_models():
+    """Read the user's live ChatGPT-account accessible model catalog cached by Codex CLI."""
+    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    candidates = [
+        os.path.join(codex_home, "models_cache.json"),
+        os.path.join(codex_home, "models.json"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw_list = data.get("models", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            sortable = []
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, dict):
+                    continue
+                vis = str(item.get("visibility") or "list").lower()
+                if vis in ("hide", "none", "hidden"):
+                    continue
+                mid = (item.get("slug") or item.get("id") or item.get("model") or "").strip()
+                if not mid:
+                    continue
+                prio = item.get("priority")
+                prio_num = int(prio) if isinstance(prio, (int, float)) else (1000 + idx)
+                label = (item.get("display_name") or item.get("name") or mid).strip()
+                sortable.append((prio_num, idx, {"id": mid, "label": f"{label}（账号已开通）"}))
+            if sortable:
+                sortable.sort(key=lambda x: (x[0], x[1]))
+                return [x[2] for x in sortable]
+        except Exception:
+            pass
+    return []
+
+
 def get_models_for_provider(provider_id):
     cache = _load_cache()
     cached = cache.get(provider_id) if isinstance(cache.get(provider_id), list) else []
+    if provider_id == "codex-cli":
+        local_codex = _read_codex_local_models()
+        if local_codex:
+            cached = local_codex + cached
     presets = PRESET_MODELS.get(provider_id, [])
 
     seen = set()
