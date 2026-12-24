@@ -19,8 +19,10 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -494,11 +496,74 @@ def _run_gemini_api(provider_cfg, settings, history, callbacks, cancel_event):
 # ---------------------------------------------------------------------------
 # 4. CLI Account Login Engines (agy / claude / codex) with Per-PID MCP Isolation
 # ---------------------------------------------------------------------------
+def _is_pid_alive(pid):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        if pid == os.getpid():
+            return True
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            h = kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259
+                return True
+            finally:
+                kernel32.CloseHandle(h)
+        else:
+            os.kill(pid, 0)
+            return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _prune_stale_copilot_mcp_entries(cli_type, bin_path, prefix="nuke_copilot_"):
+    try:
+        if cli_type == "codex-cli":
+            codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+            cfg_file = os.path.join(codex_home, "config.toml")
+            if os.path.isfile(cfg_file):
+                with open(cfg_file, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                stale_names = set()
+                for m in re.finditer(rf"\b({re.escape(prefix)}(\d+))\b", txt):
+                    inst, pid_str = m.group(1), m.group(2)
+                    if int(pid_str) != os.getpid() and not _is_pid_alive(int(pid_str)):
+                        stale_names.add(inst)
+                for inst in stale_names:
+                    run_cli_sync(bin_path, ["mcp", "remove", inst], timeout_sec=3.0)
+        elif cli_type == "gemini-cli":
+            r = run_cli_sync(bin_path, ["mcp", "list"], timeout_sec=4.0)
+            combined = f"{r.get('stdout', '')}\n{r.get('stderr', '')}"
+            for m in re.finditer(rf"\b({re.escape(prefix)}(\d+))\b", combined):
+                inst, pid_str = m.group(1), m.group(2)
+                if int(pid_str) != os.getpid() and not _is_pid_alive(int(pid_str)):
+                    run_cli_sync(bin_path, ["mcp", "remove", inst], timeout_sec=3.0)
+    except Exception:
+        pass
+
+
 def _ensure_cli_mcp_registered(cli_type, bin_path, instance_name, mcp_url):
     key = (cli_type, bin_path, instance_name)
     with _REG_LOCK:
         if key in _REGISTERED_CLI_SERVERS:
             return
+    _prune_stale_copilot_mcp_entries(cli_type, bin_path, prefix="nuke_copilot_")
     if cli_type == "codex-cli":
         run_cli_sync(bin_path, ["mcp", "remove", instance_name], timeout_sec=4.0)
         run_cli_sync(bin_path, ["mcp", "add", instance_name, "--url", mcp_url], timeout_sec=5.0)
@@ -593,7 +658,15 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
                     scene_hint = "\n[当前 Nuke 工程实时快照]:\n" + json.dumps(ov, ensure_ascii=False)
             except Exception:
                 pass
-        full_prompt = f"{sys_prompt}{scene_hint}\n\n---\n用户请求：\n{last_user}"
+        prior_ctx = ""
+        prior_msgs = [m for m in history[:-1] if m.get("role") in ("user", "assistant") and m.get("content")]
+        if prior_msgs:
+            lines_ctx = ["\n[近期对话上下文]:"]
+            for pm in prior_msgs[-6:]:
+                who = "用户" if pm.get("role") == "user" else "助手"
+                lines_ctx.append(f"{who}: {str(pm.get('content'))[:600]}")
+            prior_ctx = "\n".join(lines_ctx)
+        full_prompt = f"{sys_prompt}{scene_hint}{prior_ctx}\n\n---\n用户请求：\n{last_user}"
 
     run_tmp_dir = tempfile.mkdtemp(prefix=f"nuke-copilot-cli-{os.getpid()}-")
     mcp_config_path = os.path.join(run_tmp_dir, "mcp.json")
@@ -629,22 +702,20 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
     elif cli_type == "codex-cli":
         _ensure_cli_mcp_registered(cli_type, bin_path, instance_name, mcp_url)
         codex_flags = _detect_codex_exec_approval_flags(bin_path)
-        if resume_id:
-            args = ["exec", "resume", resume_id, "--json", "--skip-git-repo-check"]
-            if "--dangerously-bypass-approvals-and-sandbox" in codex_flags:
-                args.append("--dangerously-bypass-approvals-and-sandbox")
-            args.extend(["-o", codex_last_msg_path])
-        else:
-            args = ["exec", "--json", "--skip-git-repo-check"]
-            args.extend(codex_flags)
-            args.extend(["-o", codex_last_msg_path])
+        args = ["exec", "--skip-git-repo-check"]
+        args.extend(codex_flags)
+        args.extend(["-o", codex_last_msg_path])
+        if not resume_id:
             for d in attach_dirs:
                 args.extend(["--add-dir", d])
         for img in attach_images:
             args.extend(["-i", img])
         if model:
             args.extend(["-m", model])
-        args.append("-")
+        if resume_id:
+            args.extend(["resume", resume_id, "--json", "-"])
+        else:
+            args.extend(["--json", "-"])
         pipe_stdin = True
 
     elif cli_type == "gemini-cli":
@@ -794,8 +865,14 @@ def _run_cli_provider(cli_type, provider_cfg, settings, history, callbacks, canc
 
         reply = (final_result_text or accumulated_reply).strip()
         if code != 0 and not reply:
-            err_msg = "".join(stderr_chunks).strip()[-400:]
-            raise RuntimeError(f"CLI 执行失败 (退出码 {code}): {err_msg or '无错误输出'}")
+            if resume_id and not (cancel_event and cancel_event.is_set()):
+                return _run_cli_provider(
+                    cli_type, provider_cfg, settings, history, callbacks, cancel_event, resume_id=""
+                )
+            raw_err_lines = "".join(stderr_chunks).strip().splitlines()
+            filtered_lines = [ln for ln in raw_err_lines if "rmcp::transport::worker" not in ln and "Transport channel closed" not in ln]
+            clean_err = "\n".join(filtered_lines).strip() or "\n".join(raw_err_lines).strip()
+            raise RuntimeError(f"CLI 执行失败 (退出码 {code}): {clean_err[-450:] or '无错误输出'}")
         return {"text": reply or "操作已完成。", "sessionId": new_session_id}
     finally:
         server.set_tool_observer(None)

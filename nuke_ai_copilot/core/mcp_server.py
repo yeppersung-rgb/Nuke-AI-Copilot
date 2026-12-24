@@ -157,7 +157,7 @@ class LocalMCPServer:
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": self.instance_name, "version": "1.3.0"},
+                    "serverInfo": {"name": self.instance_name, "version": "1.3.1"},
                 },
             }
 
