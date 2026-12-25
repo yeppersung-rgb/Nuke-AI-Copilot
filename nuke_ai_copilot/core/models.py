@@ -15,15 +15,27 @@ CACHE_FILE = os.path.join(CONFIG_DIR, "models-cache.json")
 PRESET_MODELS = {
     "gemini-cli": [
         {"id": "", "label": "默认模型（自动匹配账号额度）"},
-        {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)"},
-        {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
-        {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
-        {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"},
-        {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
-        {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium · 通用)"},
-        {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
-        {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
+        {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)"},
+        {"id": "gemini-4-neon-medium", "label": "Gemini Neon (Medium)"},
+        {"id": "gemini-4-neon-low", "label": "Gemini Neon (Low)"},
+        {"id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)"},
+        {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
+        {"id": "gemini-4-carbon-low", "label": "Gemini Carbon (Low)"},
+        {"id": "gemini-helium-high", "label": "Gemini Helium (High)"},
+        {"id": "gemini-helium-xhigh", "label": "Gemini Helium (XHigh)"},
+        {"id": "gemini-helium-medium", "label": "Gemini Helium (Medium)"},
+        {"id": "gemini-helium-low", "label": "Gemini Helium (Low)"},
+        {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)"},
+        {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini Hydrogen (XHigh)"},
+        {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+        {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
+        {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
         {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
+        {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+        {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
     ],
     "claude-cli": [
         {"id": "", "label": "默认模型（CLI 自动选择）"},
@@ -144,11 +156,22 @@ def _read_codex_local_models():
 def get_models_for_provider(provider_id):
     cache = _load_cache()
     cached = cache.get(provider_id) if isinstance(cache.get(provider_id), list) else []
+    presets = PRESET_MODELS.get(provider_id, [])
+
+    if provider_id == "gemini-cli" and cached:
+        out = [{"id": "", "label": "默认模型（自动匹配账号额度）"}]
+        seen_ids = {""}
+        for item in cached:
+            mid = item.get("id", "")
+            if mid and mid not in seen_ids:
+                seen_ids.add(mid)
+                out.append(item)
+        return out
+
     if provider_id == "codex-cli":
         local_codex = _read_codex_local_models()
         if local_codex:
             cached = local_codex + cached
-    presets = PRESET_MODELS.get(provider_id, [])
 
     seen = set()
     merged = []
@@ -190,9 +213,9 @@ def fetch_live_models(provider_id, provider_cfg):
         parsed = []
         for line in res["stdout"].splitlines():
             line = line.strip()
-            if not line or line.startswith(("-", "=", "ID", "Model")):
+            if not line or line.startswith(("-", "=", "ID", "Model", "Fetching")):
                 continue
-            parts = re.split(r"\s{2,}|\t", line)
+            parts = re.split(r"\t|\s{2,}", line, maxsplit=1)
             mid = parts[0].strip()
             if mid and re.match(r"^[a-zA-Z0-9._:/-]+$", mid):
                 label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else mid

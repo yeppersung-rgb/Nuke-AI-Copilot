@@ -589,7 +589,13 @@ def _resolve_cli_bin_fast(cli_type, custom_bin=None):
 
 
 def prewarm_cli_provider(settings):
-    """Background prewarm: start ephemeral MCP server & register instance name before user's first message."""
+    """Background prewarm: auto-sync live `agy models` catalog + start ephemeral MCP server."""
+    try:
+        g_cfg = ((settings or {}).get("providers") or {}).get("gemini-cli") or {}
+        models_mod.fetch_live_models("gemini-cli", g_cfg)
+    except Exception:
+        pass
+
     pid = (settings or {}).get("activeProvider", "")
     if pid not in ("gemini-cli", "claude-cli", "codex-cli"):
         return
